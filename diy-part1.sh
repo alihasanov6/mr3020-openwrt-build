@@ -1,18 +1,40 @@
 #!/bin/bash
-#
-# https://github.com/P3TERX/Actions-OpenWrt
-# File name: diy-part1.sh
-# Description: OpenWrt DIY script part 1 (Before Update feeds)
-#
-# Copyright (c) 2019-2024 P3TERX <https://p3terx.com>
-#
-# This is free software, licensed under the MIT License.
-# See /LICENSE for more information.
-#
 
-# Uncomment a feed source
-#sed -i 's/^#\(.*helloworld\)/\1/' feeds.conf.default
+# 1. Включаем USB-хост и драйверы в конфиге ядра ath79/tiny
+KCFG="target/linux/ath79/tiny/config-default"
+touch "$KCFG"
 
-# Add a feed source
-echo 'src-git helloworld https://github.com/fw876/helloworld' >>feeds.conf.default
-#echo 'src-git passwall https://github.com/xiaorouji/openwrt-passwall' >>feeds.conf.default
+for opt in \
+  "CONFIG_USB=y" \
+  "CONFIG_USB_SUPPORT=y" \
+  "CONFIG_USB_CHIPIDEA=y" \
+  "CONFIG_USB_CHIPIDEA_HOST=y" \
+  "CONFIG_USB_EHCI_HCD=y" \
+  "CONFIG_USB_EHCI_HCD_PLATFORM=y"
+do
+  key="${opt%%=*}"
+  sed -i "/^${key}=/d; /^# ${key} is not set/d" "$KCFG"
+  echo "$opt" >> "$KCFG"
+done
+
+# 2. Патчим DTS: 16 МБ флеш + USB host + постоянное питание VBUS на GPIO8
+DTS="target/linux/ath79/dts/ar9331_tplink_tl-mr3020-v1.dts"
+if [ -f "$DTS" ]; then
+  sed -i 's/0x3d0000/0xfd0000/g; s/0x3f0000/0xff0000/g' "$DTS"
+  cat <<'EOF' >> "$DTS"
+
+&reg_usb_vbus {
+    regulator-always-on;
+};
+
+&usb {
+    dr_mode = "host";
+    vbus-supply = <&reg_usb_vbus>;
+    status = "okay";
+};
+
+&usb_phy {
+    status = "okay";
+};
+EOF
+fi
