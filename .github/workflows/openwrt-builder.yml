@@ -1,4 +1,4 @@
-name: Build MR3020 16MB + USB host + ath9k_htc
+name: Build MR3020 16MB USB
 
 on:
   workflow_dispatch:
@@ -8,89 +8,53 @@ jobs:
     runs-on: ubuntu-22.04
 
     steps:
-      - name: Checkout
-        uses: actions/checkout@v4
+      - uses: actions/checkout@v4
 
-      - name: Free Disk Space
+      - name: Free space
         uses: jlumbroso/free-disk-space@main
-        with:
-          tool-cache: true
-          android: true
-          dotnet: true
-          haskell: true
-          large-packages: true
-          swap-storage: true
 
-      - name: Install Dependencies
-        env:
-          DEBIAN_FRONTEND: noninteractive
+      - name: Install deps
         run: |
           sudo apt-get update
-          sudo apt-get install -y build-essential clang flex bison g++ gawk gcc-multilib g++-multilib gettext git libncurses5-dev libncursesw5-dev libssl-dev libelf-dev bc python3-setuptools rsync swig unzip zlib1g-dev file wget
+          sudo apt-get install -y build-essential clang flex bison g++ gawk gcc-multilib g++-multilib gettext git libncurses5-dev libncursesw5-dev libssl-dev libelf-dev bc python3-setuptools rsync swig unzip zlib1g-dev file wget cpio
 
-      - name: Clone OpenWrt 25.12
+      - name: Clone OpenWrt
         run: |
-          git clone --depth 1 https://github.com/openwrt/openwrt.git -b openwrt-25.12 openwrt
+          git clone --depth 1 -b openwrt-25.12 https://github.com/openwrt/openwrt.git openwrt
           cd openwrt
           ./scripts/feeds update -a
           ./scripts/feeds install -a
 
-      - name: Patch MR3020 for 16MB, USB host and ath9k_htc
+      - name: Patch
         run: |
           cd openwrt
-          python3 - <<'PY'
-          from pathlib import Path
-          import re
+          DTS=target/linux/ath79/dts/ar9331_tplink_tl-mr3020-v1.dts
+          sed -i 's/0x3d0000/0xfd0000/g; s/0x3c0000/0xfd0000/g; s/0x3f0000/0xff0000/g; s/0x3e0000/0xfe0000/g' "$DTS"
+          if ! grep -q "reg_usb_vbus" "$DTS"; then
+            printf '\n/ {\n\treg_usb_vbus: reg_usb_vbus {\n\t\tcompatible = "regulator-fixed";\n\t\tregulator-name = "usb_vbus";\n\t\tregulator-min-microvolt = <5000000>;\n\t\tregulator-max-microvolt = <5000000>;\n\t\tgpio = <&gpio 8 GPIO_ACTIVE_HIGH>;\n\t\tenable-active-high;\n\t\tregulator-always-on;\n\t};\n};\n' >> "$DTS"
+          else
+            printf '\n&reg_usb_vbus { regulator-always-on; };\n' >> "$DTS"
+          fi
+          printf '\n&usb { dr_mode = "host"; vbus-supply = <&reg_usb_vbus>; status = "okay"; };\n&usb_phy { status = "okay"; };\n' >> "$DTS"
 
-          # 1. DTS: 16MB layout + USB host + VBUS always on
-          dts_path = Path("target/linux/ath79/dts/ar9331_tplink_tl-mr3020-v1.dts")
-          dts = dts_path.read_text()
+          MK=target/linux/ath79/image/tiny-tp-link.mk
+          sed -i 's/\$(Device\/tplink-16mlzma)/$(Device\/tplink-4mlzma)/g' "$MK"
+          awk '
+            /define Device\/tplink_tl-mr3020-v1/ { f=1 }
+            { print }
+            f && /\$\(Device\/tplink-4mlzma\)/ {
+              print "\tTPLINK_FLASHLAYOUT := 16MLzma"
+              print "\tIMAGE_SIZE := 16128k"
+              print "\tKERNEL_SIZE := 6144k"
+              f=0
+            }
+          ' "$MK" > "$MK.tmp" && mv "$MK.tmp" "$MK"
 
-          dts = dts.replace('reg = <0x020000 0x3d0000>;', 'reg = <0x020000 0xfd0000>;')
-          dts = dts.replace('reg = <0x020000 0x3c0000>;', 'reg = <0x020000 0xfc0000>;')
-          dts = dts.replace('partition@3f0000', 'partition@ff0000')
-          dts = dts.replace('reg = <0x3f0000 0x010000>;', 'reg = <0xff0000 0x010000>;')
-          dts = dts.replace('partition@3e0000', 'partition@fe0000')
-          dts = dts.replace('reg = <0x3e0000 0x010000>;', 'reg = <0xfe0000 0x010000>;')
+          KCFG=target/linux/ath79/tiny/config-default
+          sed -i '/CONFIG_USB_CHIPIDEA_HOST/d; /CONFIG_ATH9K_HTC/d; /CONFIG_PHY_ATH79_USB/d' "$KCFG"
+          printf 'CONFIG_USB_CHIPIDEA_HOST=y\nCONFIG_PHY_ATH79_USB=m\nCONFIG_ATH9K_HTC=m\n' >> "$KCFG"
 
-          if 'reg_usb_vbus' in dts:
-              dts += '\n&reg_usb_vbus { regulator-always-on; };\n'
-          else:
-              dts += '\n/ {\n    reg_usb_vbus: reg_usb_vbus {\n        compatible = "regulator-fixed";\n        regulator-name = "usb_vbus";\n        regulator-min-microvolt = <5000000>;\n        regulator-max-microvolt = <5000000>;\n        gpio = <&gpio 8 GPIO_ACTIVE_HIGH>;\n        enable-active-high;\n        regulator-always-on;\n    };\n};\n'
-
-          dts += '\n&usb {\n    dr_mode = "host";\n    vbus-supply = <&reg_usb_vbus>;\n    status = "okay";\n};\n&usb_phy {\n    status = "okay";\n};\n'
-          dts_path.write_text(dts)
-
-          # 2. Image profile: keep tplink-4mlzma, override KERNEL_SIZE and IMAGE_SIZE
-          image_path = Path("target/linux/ath79/image/tiny-tp-link.mk")
-          image = image_path.read_text()
-          m = re.search(r'(define Device/tplink_tl-mr3020-v1\n)(.*?)(\nendef)', image, re.S)
-          if not m:
-              raise SystemExit("MR3020 profile not found")
-          header, body, footer = m.groups()
-          body = re.sub(r'^\s*(IMAGE_SIZE|KERNEL_SIZE)\s*:=.*\n?', '', body, flags=re.M)
-          body = '\tIMAGE_SIZE := 16128k\n\tKERNEL_SIZE := 6144k\n' + body
-          image = image[:m.start()] + header + body + footer + image[m.end():]
-          image_path.write_text(image)
-
-          # 3. Kernel config for USB host and ath9k_htc
-          kcfg_path = Path("target/linux/ath79/tiny/config-default")
-          kcfg = kcfg_path.read_text() if kcfg_path.exists() else ""
-          for opt in [
-              "CONFIG_USB_CHIPIDEA_HOST=y",
-              "CONFIG_PHY_ATH79_USB=m",
-              "CONFIG_ATH9K_HTC=m",
-          ]:
-              key = opt.split("=")[0]
-              kcfg = re.sub(rf"^{key}=.*\n?", "", kcfg, flags=re.M)
-              kcfg = re.sub(rf"^# {key} is not set\n?", "", kcfg, flags=re.M)
-              kcfg += opt + "\n"
-          kcfg_path.write_text(kcfg)
-
-          print("Patches applied successfully")
-          PY
-
-      - name: Configure
+      - name: Config
         run: |
           cd openwrt
           cat << 'EOF' > .config
@@ -100,15 +64,12 @@ jobs:
           CONFIG_TARGET_ROOTFS_SQUASHFS=y
           CONFIG_PACKAGE_luci=y
           CONFIG_PACKAGE_luci-i18n-base-ru=y
-          CONFIG_PACKAGE_curl=y
           CONFIG_PACKAGE_ca-bundle=y
           CONFIG_PACKAGE_kmod-usb-chipidea2=y
           CONFIG_PACKAGE_kmod-usb-ehci=y
           CONFIG_PACKAGE_kmod-phy-ath79-usb=y
           CONFIG_PACKAGE_kmod-ath9k-htc=y
           CONFIG_PACKAGE_ath9k-htc-firmware=y
-          CONFIG_PACKAGE_kmod-ath9k=y
-          CONFIG_PACKAGE_kmod-ath9k-common=y
           EOF
           rm -rf tmp
           make defconfig
@@ -119,13 +80,8 @@ jobs:
           make download -j8
           make -j$(nproc) || make -j1 V=s
 
-      - name: List Build Outputs
-        run: |
-          cd openwrt
-          find bin/targets/ath79/tiny/ -maxdepth 1 -type f -print
-
-      - name: Upload Firmware
+      - name: Upload
         uses: actions/upload-artifact@v4
         with:
           name: OpenWrt_MR3020_16MB_USB
-          path: openwrt/bin/targets/ath79/tiny/
+          path: openwrt/bin/targets/ath79/tiny/*.bin
